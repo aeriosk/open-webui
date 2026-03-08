@@ -1,6 +1,15 @@
-# TODO: Implement a more intelligent load balancing mechanism for distributing requests among multiple backend instances.
-# Current implementation uses a simple round-robin approach (random.choice). Consider incorporating algorithms like weighted round-robin,
-# least connections, or least response time for better resource utilization and performance optimization.
+"""
+Ollama API Router with Smart Load Balancing.
+
+Implements cache-aware routing to prefer Ollama instances where the requested
+model is already loaded in VRAM, reducing cold-start latency.
+
+Strategies:
+- CACHE_AWARE (default): Route to loaded instances, fallback to least connections
+- ROUND_ROBIN: Simple rotation across instances
+- LEAST_CONNECTIONS: Route to instance with fewest active requests
+- LATENCY_BASED: Route based on historical response times
+"""
 
 import asyncio
 import json
@@ -18,6 +27,7 @@ from aiocache import cached
 import requests
 
 from open_webui.utils.headers import include_user_info_headers
+from open_webui.utils.loadbalancer import get_load_balancer, RoutingStrategy
 from open_webui.models.chats import Chats
 from open_webui.models.users import UserModel
 
@@ -505,6 +515,7 @@ async def get_ollama_tags(
 async def get_ollama_loaded_models(request: Request, user=Depends(get_admin_user)):
     """
     List models that are currently loaded into Ollama memory, and which node they are loaded on.
+    Also feeds data into the load balancer for smart routing decisions.
     """
     if request.app.state.config.ENABLE_OLLAMA_API:
         request_tasks = []
@@ -532,6 +543,12 @@ async def get_ollama_loaded_models(request: Request, user=Depends(get_admin_user
                     request_tasks.append(asyncio.ensure_future(asyncio.sleep(0, None)))
 
         responses = await asyncio.gather(*request_tasks)
+
+        # Feed loaded model data into load balancer for smart routing
+        lb = get_load_balancer()
+        for idx, response in enumerate(responses):
+            if response and response.get("models"):
+                lb.update_loaded_models(response["models"], url_idx=idx)
 
         for idx, response in enumerate(responses):
             if response:
@@ -1266,15 +1283,42 @@ class GenerateChatCompletionForm(BaseModel):
 
 
 async def get_ollama_url(request: Request, model: str, url_idx: Optional[int] = None):
-    if url_idx is None:
-        models = request.app.state.OLLAMA_MODELS
-        if model not in models:
-            raise HTTPException(
-                status_code=400,
-                detail=ERROR_MESSAGES.MODEL_NOT_FOUND(model),
-            )
-        url_idx = random.choice(models[model].get("urls", []))
-    url = request.app.state.config.OLLAMA_BASE_URLS[url_idx]
+    """
+    Get the best Ollama URL for the given model using smart load balancing.
+    
+    If url_idx is specified, uses that specific instance.
+    Otherwise, uses cache-aware routing to prefer instances where
+    the model is already loaded in VRAM.
+    """
+    if url_idx is not None:
+        url = request.app.state.config.OLLAMA_BASE_URLS[url_idx]
+        return url, url_idx
+    
+    models = request.app.state.OLLAMA_MODELS
+    if model not in models:
+        raise HTTPException(
+            status_code=400,
+            detail=ERROR_MESSAGES.MODEL_NOT_FOUND(model),
+        )
+    
+    available_urls = models[model].get("urls", [])
+    if not available_urls:
+        raise HTTPException(
+            status_code=500,
+            detail=f"No available instances for model: {model}",
+        )
+    
+    # Use load balancer to select best instance
+    lb = get_load_balancer()
+    url_idx, url = lb.select_instance(
+        model=model,
+        available_url_idxs=available_urls,
+        base_urls=request.app.state.config.OLLAMA_BASE_URLS
+    )
+    
+    # Track that we're starting a request on this instance
+    lb.start_request(url_idx, url)
+    
     return url, url_idx
 
 
@@ -1783,6 +1827,41 @@ async def download_model(
         )
     else:
         return None
+
+
+@router.get("/loadbalancer/stats")
+async def get_load_balancer_stats(request: Request, user=Depends(get_admin_user)):
+    """
+    Get load balancer statistics for monitoring routing decisions.
+    Shows active requests, latencies, and cached models per instance.
+    """
+    lb = get_load_balancer()
+    return lb.get_stats()
+
+
+@router.post("/loadbalancer/strategy")
+async def set_load_balancer_strategy(
+    request: Request,
+    user=Depends(get_admin_user),
+):
+    """
+    Change the load balancer routing strategy at runtime.
+    Strategies: cache_aware, round_robin, least_connections, latency_based
+    """
+    from open_webui.utils.loadbalancer import set_load_balancer_strategy, RoutingStrategy
+    
+    data = await request.json()
+    strategy_name = data.get("strategy", "cache_aware")
+    
+    try:
+        strategy = RoutingStrategy(strategy_name)
+        set_load_balancer_strategy(strategy)
+        return {"status": "ok", "strategy": strategy_name}
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid strategy: {strategy_name}. Valid options: {[s.value for s in RoutingStrategy]}"
+        )
 
 
 # TODO: Progress bar does not reflect size & duration of upload.
