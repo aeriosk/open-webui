@@ -8,6 +8,7 @@ Strategies implemented:
 - LATENCY_BASED: Route to instance with best historical response times
 """
 
+import os
 import random
 import time
 import logging
@@ -17,6 +18,10 @@ from datetime import datetime
 from enum import Enum
 
 log = logging.getLogger(__name__)
+
+# Environment variable for default strategy (maintains backward compatibility)
+DEFAULT_STRATEGY_ENV = "OLLAMA_LOADBALANCER_STRATEGY"
+DEFAULT_STRATEGY = os.environ.get(DEFAULT_STRATEGY_ENV, "round_robin").lower()
 
 
 class RoutingStrategy(Enum):
@@ -83,8 +88,14 @@ class OllamaLoadBalancer:
     """
     Intelligent load balancer for Ollama instances.
     
-    Prioritizes routing to instances where the model is already loaded
-    in VRAM to avoid cold-start penalties.
+    Supports multiple routing strategies. Default is ROUND_ROBIN to maintain
+    backward compatibility with existing behavior (random selection).
+    
+    Set OLLAMA_LOADBALANCER_STRATEGY environment variable to change default:
+    - round_robin (default): Simple rotation across instances
+    - cache_aware: Prefer instances with model loaded in VRAM
+    - least_connections: Route to instance with fewest active requests
+    - latency_based: Route based on historical response times
     """
     
     def __init__(self, strategy: RoutingStrategy = RoutingStrategy.CACHE_AWARE):
@@ -321,7 +332,14 @@ def get_load_balancer(strategy: Optional[RoutingStrategy] = None) -> OllamaLoadB
     """Get or create the global load balancer instance."""
     global _load_balancer
     if _load_balancer is None:
-        _load_balancer = OllamaLoadBalancer(strategy=strategy or RoutingStrategy.CACHE_AWARE)
+        # Use environment variable as default, fallback to ROUND_ROBIN for backward compatibility
+        if strategy is None:
+            try:
+                strategy = RoutingStrategy(DEFAULT_STRATEGY)
+            except ValueError:
+                log.warning(f"Invalid {DEFAULT_STRATEGY_ENV}={DEFAULT_STRATEGY}, using round_robin")
+                strategy = RoutingStrategy.ROUND_ROBIN
+        _load_balancer = OllamaLoadBalancer(strategy=strategy)
     elif strategy is not None:
         _load_balancer.strategy = strategy
     return _load_balancer
